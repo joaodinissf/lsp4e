@@ -630,6 +630,80 @@ public class PullDiagnosticsTest extends AbstractTestWithProject {
 				.anyMatch(request -> request.getPreviousResultIds().equals(List.of(new PreviousResultId(uri, "result")))));
 	}
 
+	@Test
+	public void testWorkspaceDiagnosticsOfSeveralIdentifiersAreMerged(MockLanguageServerFactory factory)
+			throws Exception {
+		IFile openFile = TestUtils.createUniqueTestFile(project, "");
+		IFile closedFile = TestUtils.createUniqueTestFile(project, "");
+		factory.withConfiguration((idx, server) -> server.getWorkspaceService()
+				.setWorkspaceDiagnostics(params -> CompletableFuture.completedFuture(new WorkspaceDiagnosticReport(List.of( //
+						workspaceReport(closedFile, "from " + params.getIdentifier(), params.getIdentifier()),
+						// a document that is not in the workspace is ignored
+						new WorkspaceDocumentDiagnosticReport(new WorkspaceFullDocumentDiagnosticReport(
+								List.of(diagnostic("nowhere to show")), "file:///not/in/the/workspace.lspt", null)))))));
+		registerSyntaxAndSemanticWorkspaceDiagnostics(factory, openFile);
+		// the reports of all identifiers are published together, rather than replacing each other
+		waitForAndAssertCondition(5_000,
+				() -> getMarkerMessages(closedFile).equals(Set.of("from syntax", "from semantic")));
+
+		// what an identifier reported goes away with its registration
+		factory.getServer().getRemoteProxy().unregisterCapability(new UnregistrationParams(
+				List.of(new Unregistration("syntax", LSPMethods.TEXT_DOCUMENT_DIAGNOSTIC)))).get(1, TimeUnit.SECONDS);
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(closedFile).equals(Set.of("from semantic")));
+	}
+
+	@Test
+	public void testWorkspaceDiagnosticsOfFailingIdentifierAreKept(MockLanguageServerFactory factory) throws Exception {
+		IFile openFile = TestUtils.createUniqueTestFile(project, "");
+		IFile closedFile = TestUtils.createUniqueTestFile(project, "");
+		final var semanticFails = new AtomicBoolean();
+		final var syntaxMessage = new AtomicReference<>("syntax 1");
+		factory.withConfiguration((idx, server) -> server.getWorkspaceService().setWorkspaceDiagnostics(params -> {
+			if ("syntax".equals(params.getIdentifier())) {
+				return CompletableFuture.completedFuture(new WorkspaceDiagnosticReport(
+						List.of(workspaceReport(closedFile, syntaxMessage.get(), syntaxMessage.get()))));
+			}
+			if (semanticFails.get()) {
+				return CompletableFuture.failedFuture(new ResponseErrorException(
+						new ResponseError(ResponseErrorCode.InternalError, "workspace diagnostics failed", null)));
+			}
+			return CompletableFuture.completedFuture(
+					new WorkspaceDiagnosticReport(List.of(workspaceReport(closedFile, "semantic", "semantic"))));
+		}));
+		registerSyntaxAndSemanticWorkspaceDiagnostics(factory, openFile);
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(closedFile).equals(Set.of("syntax 1", "semantic")));
+
+		semanticFails.set(true);
+		syntaxMessage.set("syntax 2");
+		// the failed identifier keeps its last diagnostics instead of losing them
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(closedFile).equals(Set.of("syntax 2", "semantic")));
+		// also once it is not pulled anymore
+		final int requestsBeforeGivingUp = getWorkspaceDiagnosticRequests(factory).size();
+		waitForAndAssertCondition(20_000,
+				() -> getWorkspaceDiagnosticRequests(factory).stream().skip(requestsBeforeGivingUp)
+						.filter(request -> "semantic".equals(request.getIdentifier())).count() >= 5);
+		syntaxMessage.set("syntax 3");
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(closedFile).equals(Set.of("syntax 3", "semantic")));
+	}
+
+	private static void registerSyntaxAndSemanticWorkspaceDiagnostics(MockLanguageServerFactory factory,
+			IFile openFile) throws Exception {
+		TestUtils.openTextViewer(openFile);
+		IDocument document = LSPEclipseUtils.getDocument(openFile);
+		assertNotNull(document);
+		LanguageServers.forDocument(document).collectAll(ls -> CompletableFuture.completedFuture(ls))
+				.get(5, TimeUnit.SECONDS);
+
+		final var registrations = new ArrayList<Registration>();
+		for (String identifier : List.of("syntax", "semantic")) {
+			final var options = new DiagnosticRegistrationOptions(false, true);
+			options.setIdentifier(identifier);
+			registrations.add(new Registration(identifier, LSPMethods.TEXT_DOCUMENT_DIAGNOSTIC, options));
+		}
+		factory.getServer().getRemoteProxy().registerCapability(new RegistrationParams(registrations)).get(1,
+				TimeUnit.SECONDS);
+	}
+
 	private static WorkspaceDocumentDiagnosticReport workspaceReport(IFile file, String message, String resultId) {
 		final var report = new WorkspaceFullDocumentDiagnosticReport(List.of(diagnostic(message)),
 				LSPEclipseUtils.toUri(file).toString(), null);
