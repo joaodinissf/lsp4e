@@ -57,6 +57,7 @@ import org.eclipse.lsp4j.DocumentDiagnosticReport;
 import org.eclipse.lsp4j.DocumentFilter;
 import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.PreviousResultId;
+import org.eclipse.lsp4j.ProgressParams;
 import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.Registration;
 import org.eclipse.lsp4j.RegistrationParams;
@@ -68,10 +69,12 @@ import org.eclipse.lsp4j.Unregistration;
 import org.eclipse.lsp4j.UnregistrationParams;
 import org.eclipse.lsp4j.WorkspaceDiagnosticParams;
 import org.eclipse.lsp4j.WorkspaceDiagnosticReport;
+import org.eclipse.lsp4j.WorkspaceDiagnosticReportPartialResult;
 import org.eclipse.lsp4j.WorkspaceDocumentDiagnosticReport;
 import org.eclipse.lsp4j.WorkspaceFullDocumentDiagnosticReport;
 import org.eclipse.lsp4j.WorkspaceUnchangedDocumentDiagnosticReport;
 import org.eclipse.lsp4j.jsonrpc.ResponseErrorException;
+import org.eclipse.lsp4j.jsonrpc.messages.Either;
 import org.eclipse.lsp4j.jsonrpc.messages.ResponseError;
 import org.eclipse.lsp4j.jsonrpc.messages.ResponseErrorCode;
 import org.eclipse.ui.IEditorPart;
@@ -702,6 +705,117 @@ public class PullDiagnosticsTest extends AbstractTestWithProject {
 		}
 		factory.getServer().getRemoteProxy().registerCapability(new RegistrationParams(registrations)).get(1,
 				TimeUnit.SECONDS);
+	}
+
+	@Test
+	public void testPartialWorkspaceDiagnosticResults(MockLanguageServerFactory factory) throws Exception {
+		IFile openFile = TestUtils.createUniqueTestFile(project, "");
+		IFile closedFile = TestUtils.createUniqueTestFile(project, "");
+		final String closedUri = LSPEclipseUtils.toUri(closedFile).toString();
+		final var request = new CompletableFuture<WorkspaceDiagnosticReport>();
+		factory.withCapabilities(() -> withDiagnosticProvider(provider -> provider.setWorkspaceDiagnostics(true)));
+		// like a server that keeps the request open and reports through partial results
+		final var requested = new AtomicBoolean();
+		factory.withConfiguration((idx, server) -> server.getWorkspaceService().setWorkspaceDiagnostics(
+				params -> requested.compareAndSet(false, true) ? request : new CompletableFuture<>()));
+
+		TestUtils.openTextViewer(openFile);
+		waitForAndAssertCondition(5_000, () -> !getWorkspaceDiagnosticRequests(factory).isEmpty());
+		final var token = getWorkspaceDiagnosticRequests(factory).get(0).getPartialResultToken();
+		assertNotNull(token);
+
+		final var client = factory.getServer().getRemoteProxy();
+		for (String message : List.of("partial 1", "partial 2")) {
+			client.notifyProgress(new ProgressParams(token, Either.forRight(new WorkspaceDiagnosticReportPartialResult(
+					List.of(workspaceReport(closedFile, message, "result " + message))))));
+			waitForAndAssertCondition(5_000, () -> getMarkerMessages(closedFile).equals(Set.of(message)));
+		}
+
+		// the server is asked again once it completes the request, with what the partial results told
+		request.complete(new WorkspaceDiagnosticReport(List.of()));
+		waitForAndAssertCondition(5_000, () -> getWorkspaceDiagnosticRequests(factory).size() >= 2);
+		assertEquals(List.of(new PreviousResultId(closedUri, "result partial 2")),
+				getWorkspaceDiagnosticRequests(factory).get(1).getPreviousResultIds());
+		assertEquals(Set.of("partial 2"), getMarkerMessages(closedFile));
+	}
+
+	@Test
+	public void testWorkspaceRequestThatIsKeptOpenIsSentAgainWhenEditorCloses(MockLanguageServerFactory factory)
+			throws Exception {
+		IFile otherFile = TestUtils.createUniqueTestFile(project, "");
+		IFile testFile = TestUtils.createUniqueTestFile(project, "");
+		factory.withCapabilities(() -> withDiagnosticProvider(provider -> provider.setWorkspaceDiagnostics(true)));
+		factory.withConfiguration((idx, server) -> {
+			server.getTextDocumentService().setPullDiagnostics(
+					params -> CompletableFuture.completedFuture(List.of(diagnostic("from document pull"))));
+			// like a server that never completes a request and reports through partial results
+			server.getWorkspaceService().setWorkspaceDiagnostics(params -> new CompletableFuture<>());
+		});
+
+		// keeps the server running once the editor of the test file is closed
+		TestUtils.openTextViewer(otherFile);
+		waitForAndAssertCondition(5_000, () -> !getWorkspaceDiagnosticRequests(factory).isEmpty());
+		final var client = factory.getServer().getRemoteProxy();
+		client.notifyProgress(new ProgressParams(getWorkspaceDiagnosticRequests(factory).get(0).getPartialResultToken(),
+				Either.forRight(new WorkspaceDiagnosticReportPartialResult(
+						List.of(workspaceReport(testFile, "from workspace pull", "result"))))));
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(testFile).equals(Set.of("from workspace pull")));
+
+		IEditorPart editor = TestUtils.openEditor(testFile);
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(testFile).equals(Set.of("from document pull")));
+		assertEquals(1, getWorkspaceDiagnosticRequests(factory).size());
+
+		// the server would not report the document again in answer to the request that it keeps open
+		TestUtils.closeEditor(editor, false);
+		waitForAndAssertCondition(5_000, () -> getWorkspaceDiagnosticRequests(factory).size() >= 2);
+		final var again = getWorkspaceDiagnosticRequests(factory).get(1);
+		assertEquals(List.of(), again.getPreviousResultIds());
+		client.notifyProgress(new ProgressParams(again.getPartialResultToken(),
+				Either.forRight(new WorkspaceDiagnosticReportPartialResult(
+						List.of(workspaceReport(testFile, "from workspace pull again", "result 2"))))));
+		waitForAndAssertCondition(5_000,
+				() -> getMarkerMessages(testFile).equals(Set.of("from workspace pull again")));
+	}
+
+	@Test
+	public void testPartialResultOfWorkspaceRequestThatWasSentAgainIsIgnored(MockLanguageServerFactory factory)
+			throws Exception {
+		IFile otherFile = TestUtils.createUniqueTestFile(project, "");
+		IFile testFile = TestUtils.createUniqueTestFile(project, "");
+		IFile closedFile = TestUtils.createUniqueTestFile(project, "");
+		factory.withCapabilities(() -> withDiagnosticProvider(provider -> provider.setWorkspaceDiagnostics(true)));
+		factory.withConfiguration((idx, server) -> {
+			server.getTextDocumentService().setPullDiagnostics(
+					params -> CompletableFuture.completedFuture(List.of(diagnostic("from document pull"))));
+			server.getWorkspaceService().setWorkspaceDiagnostics(params -> new CompletableFuture<>());
+		});
+
+		TestUtils.openTextViewer(otherFile);
+		waitForAndAssertCondition(5_000, () -> !getWorkspaceDiagnosticRequests(factory).isEmpty());
+		final var client = factory.getServer().getRemoteProxy();
+		final var firstToken = getWorkspaceDiagnosticRequests(factory).get(0).getPartialResultToken();
+		client.notifyProgress(new ProgressParams(firstToken, Either.forRight(new WorkspaceDiagnosticReportPartialResult(
+				List.of(workspaceReport(testFile, "from first request", "result 1"))))));
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(testFile).equals(Set.of("from first request")));
+
+		// the request is sent again when the editor of a document it reported closes
+		IEditorPart editor = TestUtils.openEditor(testFile);
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(testFile).equals(Set.of("from document pull")));
+		TestUtils.closeEditor(editor, false);
+		waitForAndAssertCondition(5_000, () -> getWorkspaceDiagnosticRequests(factory).size() >= 2);
+		final var secondToken = getWorkspaceDiagnosticRequests(factory).get(1).getPartialResultToken();
+
+		client.notifyProgress(new ProgressParams(secondToken, Either.forRight(new WorkspaceDiagnosticReportPartialResult(
+				List.of(workspaceReport(testFile, "from second request", "result 2"))))));
+		// like a server that did not stop working on the first request yet
+		client.notifyProgress(new ProgressParams(firstToken, Either.forRight(new WorkspaceDiagnosticReportPartialResult(
+				List.of(workspaceReport(testFile, "late from first request", "result 3"))))));
+		// handled after the two above
+		client.notifyProgress(new ProgressParams(secondToken, Either.forRight(new WorkspaceDiagnosticReportPartialResult(
+				List.of(workspaceReport(closedFile, "from second request", "result 4"))))));
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(closedFile).equals(Set.of("from second request")));
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(testFile).equals(Set.of("from second request")));
+		assertFalse(waitForCondition(1_000, () -> !getMarkerMessages(testFile).equals(Set.of("from second request"))));
 	}
 
 	private static WorkspaceDocumentDiagnosticReport workspaceReport(IFile file, String message, String resultId) {
