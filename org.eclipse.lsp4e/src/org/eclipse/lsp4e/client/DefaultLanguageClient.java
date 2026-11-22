@@ -34,7 +34,6 @@ import org.eclipse.lsp4e.LanguageServerPlugin;
 import org.eclipse.lsp4e.LanguageServerWrapper;
 import org.eclipse.lsp4e.ServerMessageHandler;
 import org.eclipse.lsp4e.internal.AbstractLSPCodeMiningProvider;
-import org.eclipse.lsp4e.internal.CancellationUtil;
 import org.eclipse.lsp4e.internal.LSPMethods;
 import org.eclipse.lsp4e.operations.diagnostics.PullDiagnosticsReconcilingStrategy;
 import org.eclipse.lsp4e.progress.LSPProgressManager;
@@ -43,7 +42,6 @@ import org.eclipse.lsp4e.ui.UI;
 import org.eclipse.lsp4j.ApplyWorkspaceEditParams;
 import org.eclipse.lsp4j.ApplyWorkspaceEditResponse;
 import org.eclipse.lsp4j.ConfigurationParams;
-import org.eclipse.lsp4j.DiagnosticRegistrationOptions;
 import org.eclipse.lsp4j.Location;
 import org.eclipse.lsp4j.MessageActionItem;
 import org.eclipse.lsp4j.MessageParams;
@@ -57,7 +55,6 @@ import org.eclipse.lsp4j.ShowMessageRequestParams;
 import org.eclipse.lsp4j.Unregistration;
 import org.eclipse.lsp4j.UnregistrationParams;
 import org.eclipse.lsp4j.WorkDoneProgressCreateParams;
-import org.eclipse.lsp4j.WorkspaceDiagnosticParams;
 import org.eclipse.lsp4j.WorkspaceFolder;
 import org.eclipse.lsp4j.services.LanguageClient;
 import org.eclipse.lsp4j.services.LanguageServer;
@@ -227,45 +224,10 @@ public class DefaultLanguageClient implements LanguageClient {
 
 	@Override
 	public CompletableFuture<@Nullable Void> refreshDiagnostics() {
-		// not from the thread that reads the messages of the server, and the pulls are not awaited, as the
-		// server may keep a workspace pull open for long
-		return CompletableFuture.runAsync(() -> {
-			PullDiagnosticsReconcilingStrategy.refresh(wrapper);
-			if (wrapper.getRegistrationOptions(null, LSPMethods.TEXT_DOCUMENT_DIAGNOSTIC,
-					DiagnosticRegistrationOptions.class).stream()
-					.anyMatch(DiagnosticRegistrationOptions::isWorkspaceDiagnostics)) {
-				pullWorkspaceDiagnostics();
-			}
-		});
-	}
-
-	private void pullWorkspaceDiagnostics() {
-		this.server.getWorkspaceService().diagnostic(new WorkspaceDiagnosticParams(List.of()))
-				.whenCompleteAsync((report, ex) -> {
-					if (ex != null) {
-						if (!CancellationUtil.isRequestCancelledException(ex)) {
-							LanguageServerPlugin.logError(ex);
-						}
-						return;
-					}
-					for (final var documentReport : report.getItems()) {
-						if (!documentReport.isLeft()) {
-							continue;
-						}
-						final var fullReport = documentReport.getLeft();
-						try {
-							// a document whose diagnostics are pulled gets them from the refresh above
-							if (!PullDiagnosticsReconcilingStrategy.isPulling(wrapper,
-									LSPEclipseUtils.toUri(fullReport.getUri()))) {
-								publishDiagnostics(
-										new PublishDiagnosticsParams(fullReport.getUri(), fullReport.getItems()));
-							}
-						} catch (RuntimeException e) {
-							// what cannot be published does not keep the diagnostics of the other documents back
-							LanguageServerPlugin.logError(e);
-						}
-					}
-				});
+		// workspace diagnostics are pulled again and again anyway, unless the server kept failing
+		wrapper.getWorkspaceDiagnosticsPuller().refresh();
+		// not from the thread that reads the messages of the server
+		return CompletableFuture.runAsync(() -> PullDiagnosticsReconcilingStrategy.refresh(wrapper));
 	}
 
 	/**
