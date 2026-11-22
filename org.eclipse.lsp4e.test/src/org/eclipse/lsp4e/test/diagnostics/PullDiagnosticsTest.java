@@ -22,6 +22,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -52,6 +53,10 @@ import org.eclipse.lsp4j.Registration;
 import org.eclipse.lsp4j.RegistrationParams;
 import org.eclipse.lsp4j.ServerCapabilities;
 import org.eclipse.lsp4j.TextDocumentServerCapabilities;
+import org.eclipse.lsp4j.WorkspaceDiagnosticParams;
+import org.eclipse.lsp4j.WorkspaceDiagnosticReport;
+import org.eclipse.lsp4j.WorkspaceDocumentDiagnosticReport;
+import org.eclipse.lsp4j.WorkspaceFullDocumentDiagnosticReport;
 import org.eclipse.lsp4j.jsonrpc.ResponseErrorException;
 import org.eclipse.lsp4j.jsonrpc.messages.ResponseError;
 import org.eclipse.lsp4j.jsonrpc.messages.ResponseErrorCode;
@@ -205,6 +210,95 @@ public class PullDiagnosticsTest extends AbstractTestWithProject {
 		} finally {
 			strategy.uninstall();
 		}
+	}
+
+	@Test
+	public void testRefreshPullsOpenDocumentAgain(MockLanguageServerFactory factory) throws Exception {
+		final var message = new AtomicReference<>("before refresh");
+		factory.withCapabilities(() -> withDiagnosticProvider(provider -> {}));
+		factory.withConfiguration((idx, server) -> server.getTextDocumentService()
+				.setPullDiagnostics(params -> CompletableFuture.completedFuture(List.of(diagnostic(message.get())))));
+
+		IFile testFile = TestUtils.createUniqueTestFile(project, "");
+		TestUtils.openTextViewer(testFile);
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(testFile).equals(Set.of("before refresh")));
+		// until the pulls that follow the opening of an editor are over, for the refresh to be what pulls again
+		for (final var requests = new AtomicInteger(-1); requests.get() != getDiagnosticRequests(factory).size();) {
+			requests.set(getDiagnosticRequests(factory).size());
+			waitForCondition(2_500, () -> requests.get() != getDiagnosticRequests(factory).size());
+		}
+
+		message.set("after refresh");
+		factory.getServer().getRemoteProxy().refreshDiagnostics().get(5, TimeUnit.SECONDS);
+
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(testFile).equals(Set.of("after refresh")));
+		// the server did not announce workspace diagnostics, so it must not be asked for them
+		assertEquals(List.of(), factory.getServer().getWorkspaceService().getDiagnosticRequests());
+	}
+
+	@Test
+	public void testRefreshPullsWorkspaceDiagnosticsWhenSupported(MockLanguageServerFactory factory) throws Exception {
+		IFile openFile = TestUtils.createUniqueTestFile(project, "");
+		IFile closedFile = TestUtils.createUniqueTestFile(project, "");
+		factory.withCapabilities(() -> withDiagnosticProvider(provider -> {
+			provider.setIdentifier("test-identifier");
+			provider.setWorkspaceDiagnostics(true);
+		}));
+		final var documentPull = new AtomicReference<>(
+				CompletableFuture.completedFuture(List.of(diagnostic("from document pull"))));
+		factory.withConfiguration((idx, server) -> {
+			server.getTextDocumentService().setPullDiagnostics(params -> documentPull.get());
+			server.getWorkspaceService().setWorkspaceDiagnostics(
+					params -> CompletableFuture.completedFuture(new WorkspaceDiagnosticReport(List.of( //
+							workspaceReport(openFile, "from workspace pull"),
+							workspaceReport(closedFile, "from workspace pull")))));
+		});
+
+		TestUtils.openTextViewer(openFile);
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(openFile).equals(Set.of("from document pull")));
+		// no later document pull is answered, so it cannot hide a workspace report that was published
+		documentPull.set(new CompletableFuture<>());
+
+		factory.getServer().getRemoteProxy().refreshDiagnostics().get(5, TimeUnit.SECONDS);
+
+		// the report of the open file comes first, so it was handled once the closed file has its markers
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(closedFile).equals(Set.of("from workspace pull")));
+		// the document pull wins for a document that is open
+		assertEquals(Set.of("from document pull"), getMarkerMessages(openFile));
+		List<WorkspaceDiagnosticParams> requests = factory.getServer().getWorkspaceService().getDiagnosticRequests();
+		assertEquals(1, requests.size());
+		assertEquals(List.of(), requests.get(0).getPreviousResultIds());
+	}
+
+	@Test
+	public void testRefreshPublishesWorkspaceDiagnosticsOfOpenDocumentThatIsNotPulled(MockLanguageServerFactory factory)
+			throws Exception {
+		IFile openFile = TestUtils.createUniqueTestFile(project, "");
+		factory.withCapabilities(() -> withDiagnosticProvider(provider -> {
+			final var filter = new DocumentFilter();
+			filter.setLanguage("otherLanguage");
+			provider.setDocumentSelector(List.of(filter));
+			provider.setWorkspaceDiagnostics(true);
+		}));
+		factory.withConfiguration((idx, server) -> server.getWorkspaceService().setWorkspaceDiagnostics(
+				params -> CompletableFuture.completedFuture(
+						new WorkspaceDiagnosticReport(List.of(workspaceReport(openFile, "from workspace pull"))))));
+
+		ITextViewer viewer = TestUtils.openTextViewer(openFile);
+		// until the server is initialized and connected to the document
+		LanguageServers.forDocument(viewer.getDocument()).collectAll(ls -> CompletableFuture.completedFuture(ls))
+				.get(5, TimeUnit.SECONDS);
+
+		factory.getServer().getRemoteProxy().refreshDiagnostics().get(5, TimeUnit.SECONDS);
+
+		// the diagnostics of the document are not pulled, so the workspace diagnostics are all there is for it
+		waitForAndAssertCondition(5_000, () -> getMarkerMessages(openFile).equals(Set.of("from workspace pull")));
+		assertEquals(List.of(), getDiagnosticRequests(factory));
+	}
+
+	private static WorkspaceDocumentDiagnosticReport workspaceReport(IFile file, String message) {
+		return new WorkspaceDocumentDiagnosticReport(new WorkspaceFullDocumentDiagnosticReport(
+				List.of(diagnostic(message)), LSPEclipseUtils.toUri(file).toString(), null));
 	}
 
 	private static ResponseErrorException serverCancelled() {
