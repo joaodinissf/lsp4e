@@ -15,14 +15,20 @@ import static org.eclipse.lsp4e.operations.inlinecompletion.internal.InlineCompl
 import static org.eclipse.lsp4e.test.inlinecompletion.InlineCompletionTest.*;
 import static org.eclipse.lsp4e.test.utils.TestUtils.waitForAndAssertCondition;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import org.eclipse.jface.text.source.ISourceViewer;
+import org.eclipse.lsp4e.LanguageServerWrapper;
+import org.eclipse.lsp4e.LanguageServiceAccessor;
+import org.eclipse.lsp4e.operations.inlinecompletion.internal.InlineCompletionController;
 import org.eclipse.lsp4e.operations.inlinecompletion.internal.InlineCompletionStatus;
 import org.eclipse.lsp4e.test.utils.AbstractTestWithProject;
 import org.eclipse.lsp4e.test.utils.TestUtils;
@@ -136,6 +142,65 @@ public class InlineCompletionStatusTest extends AbstractTestWithProject {
 		waitForStatus(READY_AUTOMATIC);
 		UI.getActivePage().closeEditor(UI.getActivePage().getActiveEditor(), false);
 		waitForStatus(INITIALIZING);
+	}
+
+	private LanguageServerWrapper wrapper() {
+		final List<LanguageServerWrapper> wrappers = LanguageServiceAccessor.getStartedWrappers(project, null, false);
+		assertEquals(1, wrappers.size());
+		return wrappers.get(0);
+	}
+
+	@Test
+	public void aRestartedServerIsCheckedForTheCapabilityAgain(MockLanguageServerFactory factory) throws Exception {
+		final var capable = new AtomicBoolean();
+		factory.withCapabilities(() -> capable.get() ? InlineCompletionTest.capabilities()
+				: MockLanguageServer.defaultServerCapabilities());
+		openEditor(TestUtils.createUniqueTestFile(project, "hello\n"));
+		final LanguageServerWrapper wrapper = wrapper();
+		processEvents(300);
+		assertEquals(INITIALIZING, status.getState());
+
+		capable.set(true);
+		wrapper.restart();
+		waitForStatus(READY_AUTOMATIC);
+
+		capable.set(false);
+		wrapper.restart();
+		waitForStatus(INITIALIZING);
+	}
+
+	@Test
+	public void aRestartThatCancelsTheCheckForTheCapabilityRepeatsIt(MockLanguageServerFactory factory)
+			throws Exception {
+		final var capable = new AtomicBoolean();
+		factory.withCapabilities(() -> capable.get() ? InlineCompletionTest.capabilities()
+				: MockLanguageServer.defaultServerCapabilities());
+		final var starting = new CountDownLatch(1);
+		final var proceed = new CountDownLatch(1);
+		factory.withConfiguration((index, server) -> {
+			if (index == 1) {
+				// the launch that the check waits for, until the restart cancels both
+				starting.countDown();
+				try {
+					proceed.await(10, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		});
+		openEditor(TestUtils.createUniqueTestFile(project, "hello\n"));
+		final LanguageServerWrapper wrapper = wrapper();
+		try {
+			wrapper.stop();
+			capable.set(true);
+			wrapper.start();
+			assertTrue(starting.await(5, TimeUnit.SECONDS));
+			InlineCompletionController.publishActiveEditorStatus();
+			wrapper.restart();
+		} finally {
+			proceed.countDown();
+		}
+		waitForStatus(READY_AUTOMATIC);
 	}
 
 	@Test

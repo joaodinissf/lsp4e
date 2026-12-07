@@ -86,6 +86,7 @@ import org.eclipse.lsp4e.internal.ArrayUtil;
 import org.eclipse.lsp4e.internal.CancellationUtil;
 import org.eclipse.lsp4e.internal.DynamicRegistrationManager;
 import org.eclipse.lsp4e.internal.FileBufferListenerAdapter;
+import org.eclipse.lsp4e.internal.ServerRestartNotifier;
 import org.eclipse.lsp4e.internal.SupportedFeatures;
 import org.eclipse.lsp4e.internal.files.FileSystemWatcherManager;
 import org.eclipse.lsp4e.logging.LoggingStreamConnectionProviderProxy;
@@ -255,6 +256,8 @@ public class LanguageServerWrapper {
 	protected final InitializeParams initParams = new InitializeParams();
 
 	private @Nullable CompletableFuture<@Nullable Void> initializeFuture;
+	/** Whether a start was tried before, so that the next one is a restart for the open editors. */
+	private boolean startedBefore;
 
 	private volatile @Nullable InitializeResult initializeResult;
 	private volatile @Nullable ServerInfo serverInfo;
@@ -434,6 +437,8 @@ public class LanguageServerWrapper {
 			final URI rootURI = getRootURI();
 			final Job job = createInitializeLanguageServerJob();
 			final LanguageServerContext workingContext = context;
+			final boolean restart = startedBefore;
+			startedBefore = true;
 
 			final CompletableFuture<@Nullable Void> currentInitializeFuture = this.initializeFuture = CompletableFuture.supplyAsync(() -> {
 				synchronized (workingContext) {
@@ -560,6 +565,10 @@ public class LanguageServerWrapper {
 				for (Entry<URI, IDocument> fileToReconnect : filesToReconnect.entrySet()) {
 					connect(fileToReconnect.getKey(), fileToReconnect.getValue());
 				}
+				// not for a server that is stopped again already, which asking it anew would start
+				if (restart && isCurrentInitialization(currentInitializeFuture)) {
+					ServerRestartNotifier.serverRestarted(this);
+				}
 			});
 			currentInitializeFuture.thenRunAsync(() -> {
 				processErrorStream(castNonNull(workingContext.lspStreamProvider), l -> LanguageServerPlugin.getDefault().getLog().error(l), e -> {throw new UncheckedIOException(e);});
@@ -569,6 +578,10 @@ public class LanguageServerWrapper {
 				job.schedule();
 			}
 		}
+	}
+
+	private synchronized boolean isCurrentInitialization(CompletableFuture<@Nullable Void> future) {
+		return initializeFuture == future;
 	}
 
 	private void markInitializationProgress(LanguageServerContext context) {

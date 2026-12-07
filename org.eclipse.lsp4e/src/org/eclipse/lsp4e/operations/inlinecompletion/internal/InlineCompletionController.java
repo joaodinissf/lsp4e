@@ -29,6 +29,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.core.commands.operations.IOperationHistory;
@@ -76,6 +77,7 @@ import org.eclipse.lsp4e.internal.CancellationSupport;
 import org.eclipse.lsp4e.internal.CancellationUtil;
 import org.eclipse.lsp4e.internal.FileBufferListenerAdapter;
 import org.eclipse.lsp4e.internal.GhostTextRegistry;
+import org.eclipse.lsp4e.internal.ServerRestartNotifier;
 import org.eclipse.lsp4e.operations.completion.LSCompletionProposal;
 import org.eclipse.lsp4e.operations.inlinecompletion.CurrentCompletionInfo;
 import org.eclipse.lsp4e.operations.inlinecompletion.InlineCompletionEvent;
@@ -263,6 +265,8 @@ public final class InlineCompletionController {
 	private boolean lastRequestFailed;
 	/** Whether a server for the document is known to have the capability. */
 	private boolean serverCapable;
+	/** Counts the checks for a capable server, so that only the answer to the last one is used. */
+	private int serverCapableCheck;
 	private boolean requestedAlternatives;
 
 	private int caretBeforeChange;
@@ -327,6 +331,8 @@ public final class InlineCompletionController {
 	};
 
 	private final CaretListener caretListener = event -> onCaretMoved();
+
+	private final Consumer<LanguageServerWrapper> serverRestartListener = this::onServerRestarted;
 
 	private final FocusListener focusListener = new FocusAdapter() {
 		@Override
@@ -491,6 +497,7 @@ public final class InlineCompletionController {
 		if (history != null) {
 			history.addOperationHistoryListener(historyListener);
 		}
+		ServerRestartNotifier.addListener(serverRestartListener);
 		refreshServerCapable();
 	}
 
@@ -521,6 +528,7 @@ public final class InlineCompletionController {
 		}
 		setDocument(null);
 		FileBuffers.getTextFileBufferManager().removeFileBufferListener(saveListener);
+		ServerRestartNotifier.removeListener(serverRestartListener);
 		viewer.removeTextInputListener(inputListener);
 		disposeStyledFonts();
 		if (!textWidget.isDisposed()) {
@@ -1010,16 +1018,29 @@ public final class InlineCompletionController {
 
 	// ---- status --------------------------------------------------------------------------------------
 
+	/** A restarted server can have other capabilities, and its restart cancels a check that was not done. */
+	private void onServerRestarted(LanguageServerWrapper wrapper) {
+		if (!display.isDisposed()) {
+			display.asyncExec(() -> {
+				final IDocument doc = document;
+				if (!disposed && doc != null && ServerRestartNotifier.isServerFor(wrapper, doc)) {
+					refreshServerCapable();
+				}
+			});
+		}
+	}
+
 	/** Finds out, without blocking, whether a server for the document has the capability. */
 	private void refreshServerCapable() {
 		final IDocument doc = document;
 		if (doc == null) {
 			return;
 		}
+		final int check = ++serverCapableCheck;
 		LanguageServers.forDocument(doc).withCapability(ServerCapabilities::getInlineCompletionProvider)
 				.collectAll((wrapper, server) -> CompletableFuture.completedFuture(Boolean.TRUE))
 				.thenAccept(servers -> display.asyncExec(() -> {
-					if (!disposed && document == doc) {
+					if (!disposed && document == doc && check == serverCapableCheck) {
 						serverCapable = !servers.isEmpty();
 						publishStatus();
 					}
