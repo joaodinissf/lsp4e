@@ -9,13 +9,19 @@
 package org.eclipse.lsp4e.test.semanticTokens;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.jface.text.ITextViewer;
+import org.eclipse.lsp4e.LanguageServerWrapper;
+import org.eclipse.lsp4e.LanguageServiceAccessor;
 import org.eclipse.lsp4e.test.utils.AbstractTestWithProject;
 import org.eclipse.lsp4e.test.utils.TestUtils;
 import org.eclipse.lsp4e.tests.mock.MockLanguageServerFactory;
@@ -83,5 +89,88 @@ public class SemanticHighlightReconcilerStrategyTest extends AbstractTestWithPro
 		assertEquals(31, styleRanges[5].start);
 		assertEquals(11, styleRanges[5].length);
 		assertNotEquals(styleRanges[5].foreground, backgroundColor);
+	}
+
+	private static final String SEMANTIC_TOKENS_FULL = "textDocument/semanticTokens/full";
+
+	/**
+	 * Whether the second keyword of {@link SemanticTokensTestUtil#keywordText} has a style of its own, which
+	 * only the semantic tokens give it.
+	 */
+	private static boolean hasSemanticStyles(ITextViewer textViewer) {
+		for (StyleRange styleRange : textViewer.getTextWidget().getStyleRanges()) {
+			if (styleRange.start == 15 && styleRange.length == 4 && styleRange.foreground != null) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static SemanticTokens keywordSemanticTokens(MockLanguageServerFactory factory) {
+		SemanticTokensTestUtil.setSemanticTokensLegend(List.of("keyword"), List.of("obsolete"), factory);
+		final var semanticTokens = new SemanticTokens();
+		semanticTokens.setData(SemanticTokensTestUtil.keywordSemanticTokens());
+		return semanticTokens;
+	}
+
+	private LanguageServerWrapper wrapper() {
+		final List<LanguageServerWrapper> wrappers = LanguageServiceAccessor.getStartedWrappers(project, null, false);
+		assertEquals(1, wrappers.size());
+		return wrappers.get(0);
+	}
+
+	@Test
+	public void testRestartedServerIsAskedForTheTokens(MockLanguageServerFactory factory) throws CoreException {
+		final SemanticTokens semanticTokens = keywordSemanticTokens(factory);
+		factory.withConfiguration((idx, server) -> {
+			if (idx > 0) {
+				// only the restarted server has tokens
+				server.getTextDocumentService().setSemanticTokens(semanticTokens);
+			}
+		});
+
+		IFile file = TestUtils.createUniqueTestFile(project, "lsptm", SemanticTokensTestUtil.keywordText);
+		ITextViewer textViewer = TestUtils.openTextViewer(file);
+		TestUtils.waitForAndAssertCondition(5_000, () -> {
+			return factory.requestMethods.containsValue(SEMANTIC_TOKENS_FULL);
+		});
+		DisplayHelper.sleep(shell.getDisplay(), 500);
+		assertFalse(hasSemanticStyles(textViewer));
+
+		wrapper().restart();
+
+		TestUtils.waitForAndAssertCondition(5_000, () -> hasSemanticStyles(textViewer));
+	}
+
+	@Test
+	public void testRestartThatCancelsTheInitialReconcileRepeatsIt(MockLanguageServerFactory factory) throws Exception {
+		final SemanticTokens semanticTokens = keywordSemanticTokens(factory);
+		final var starting = new CountDownLatch(1);
+		final var proceed = new CountDownLatch(1);
+		factory.withConfiguration((idx, server) -> {
+			server.getTextDocumentService().setSemanticTokens(semanticTokens);
+			if (idx == 0) {
+				// the launch that the initial reconcile waits for, until the restart cancels both
+				starting.countDown();
+				try {
+					proceed.await(10, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		});
+
+		IFile file = TestUtils.createUniqueTestFile(project, "lsptm", SemanticTokensTestUtil.keywordText);
+		ITextViewer textViewer;
+		try {
+			textViewer = TestUtils.openTextViewer(file);
+			assertTrue(starting.await(5, TimeUnit.SECONDS));
+			DisplayHelper.sleep(shell.getDisplay(), 500); // the initial reconcile has asked by now
+			wrapper().restart();
+		} finally {
+			proceed.countDown();
+		}
+
+		TestUtils.waitForAndAssertCondition(5_000, () -> hasSemanticStyles(textViewer));
 	}
 }

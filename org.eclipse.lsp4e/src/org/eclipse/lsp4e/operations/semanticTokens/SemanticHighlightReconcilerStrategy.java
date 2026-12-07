@@ -13,6 +13,7 @@ import static org.eclipse.lsp4e.internal.NullSafetyHelper.castNonNull;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import org.eclipse.core.runtime.IProgressMonitor;
@@ -32,9 +33,11 @@ import org.eclipse.jface.text.reconciler.IReconcilingStrategy;
 import org.eclipse.jface.text.reconciler.IReconcilingStrategyExtension;
 import org.eclipse.lsp4e.LSPEclipseUtils;
 import org.eclipse.lsp4e.LanguageServerPlugin;
+import org.eclipse.lsp4e.LanguageServerWrapper;
 import org.eclipse.lsp4e.internal.CancellationUtil;
 import org.eclipse.lsp4e.internal.DocumentUtil;
 import org.eclipse.lsp4e.internal.Pair;
+import org.eclipse.lsp4e.internal.ServerRestartNotifier;
 import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.SemanticTokens;
 import org.eclipse.lsp4j.SemanticTokensLegend;
@@ -77,9 +80,9 @@ public class SemanticHighlightReconcilerStrategy
 
 	private final boolean disabled;
 
-	private @Nullable ITextViewer viewer;
+	private volatile @Nullable ITextViewer viewer;
 
-	private @Nullable IDocument document;
+	private volatile @Nullable IDocument document;
 
 	private @Nullable StyleRangeHolder styleRangeHolder;
 
@@ -101,6 +104,8 @@ public class SemanticHighlightReconcilerStrategy
 	private @Nullable CompletableFuture<Optional<VersionedSemanticTokens>> semanticTokensFullFuture;
 
 	private StyleRangeMerger merger;
+
+	private final Consumer<LanguageServerWrapper> serverRestartListener = this::serverRestarted;
 
 	public SemanticHighlightReconcilerStrategy() {
 		IPreferenceStore store = LanguageServerPlugin.getDefault().getPreferenceStore();
@@ -132,6 +137,7 @@ public class SemanticHighlightReconcilerStrategy
 		styleRangeHolder = new StyleRangeHolder();
 		textViewer.addTextListener(styleRangeHolder);
 		viewer = textViewer;
+		ServerRestartNotifier.addListener(serverRestartListener);
 	}
 
 	/**
@@ -145,6 +151,7 @@ public class SemanticHighlightReconcilerStrategy
 			return;
 		}
 		this.viewer = null; // Indicate that we're not installed or in the phase of deinstalling
+		ServerRestartNotifier.removeListener(serverRestartListener);
 		cancelSemanticTokensFull();
 		semanticTokensDataStreamProcessor = null;
 		if (viewer instanceof final TextViewer textViewerImpl) {
@@ -220,36 +227,82 @@ public class SemanticHighlightReconcilerStrategy
 		});
 	}
 
-	private void cancelSemanticTokensFull() {
+	private synchronized void cancelSemanticTokensFull() {
 		if (semanticTokensFullFuture != null) {
 			semanticTokensFullFuture.cancel(true);
 		}
 	}
 
-	private void fullReconcile() {
-		final var viewer = this.viewer;
+	/**
+	 * Requests the semantic tokens of the whole document, in place of a request that is not answered yet.
+	 *
+	 * @return the pending tokens, or {@code null} if there is nothing to request them for
+	 */
+	private @Nullable CompletableFuture<Optional<VersionedSemanticTokens>> requestSemanticTokensFull() {
+		final var document = this.document;
 		if (disabled || viewer == null) { // Skip any processing
+			return null;
+		}
+		if (document == null) {
+			cancelSemanticTokensFull();
+			return null;
+		}
+		long modificationStamp = DocumentUtil.getDocumentModificationStamp(document);
+		final var semanticTokensFullFuture = SemanticTokensClient.DEFAULT.requestFullSemanticTokens(document,
+				(legend, semanticTokens) -> new VersionedSemanticTokens(modificationStamp, Pair.of(semanticTokens, legend), document));
+		// the reconciler and a restarted server can ask at the same time
+		synchronized (this) {
+			cancelSemanticTokensFull();
+			this.semanticTokensFullFuture = semanticTokensFullFuture;
+		}
+		return semanticTokensFullFuture;
+	}
+
+	private void applySemanticTokens(final Optional<VersionedSemanticTokens> semanticTokens) {
+		semanticTokens.ifPresent(versionedSemanticTokens ->
+				versionedSemanticTokens.apply(this::saveStyle, this::invalidateTextPresentation));
+	}
+
+	/**
+	 * @return whether the reconcile was done, rather than cancelled before the tokens were there
+	 */
+	private boolean fullReconcile() {
+		try {
+			final var semanticTokensFullFuture = requestSemanticTokensFull();
+			if (semanticTokensFullFuture != null) {
+				// background thread with cancellation support, no timeout needed
+				applySemanticTokens(semanticTokensFullFuture.get());
+			}
+		} catch (InterruptedException e) {
+			LanguageServerPlugin.logError(e);
+			Thread.currentThread().interrupt();
+		} catch (Exception e) {
+			if (CancellationUtil.isRequestCancelledException(e)) { // do not report error if the server has cancelled the request
+				return false;
+			}
+			LanguageServerPlugin.logError(e);
+		}
+		return true;
+	}
+
+	/**
+	 * The restart of a server cancels the requests that it has not answered, and the reconciler asks again
+	 * only once the document changes, so the tokens are requested from the restarted server here. This is
+	 * called on a background thread and does not wait for the tokens.
+	 */
+	private void serverRestarted(final LanguageServerWrapper wrapper) {
+		final var document = this.document;
+		if (viewer == null || document == null || !ServerRestartNotifier.isServerFor(wrapper, document)) {
 			return;
 		}
-		final var document = this.document;
-		cancelSemanticTokensFull();
-		if (document != null) {
-			long modificationStamp = DocumentUtil.getDocumentModificationStamp(document);
-			try {
-				final var semanticTokensFullFuture = SemanticTokensClient.DEFAULT.requestFullSemanticTokens(document,
-						(legend, semanticTokens) -> new VersionedSemanticTokens(modificationStamp, Pair.of(semanticTokens, legend), document));
-				this.semanticTokensFullFuture = semanticTokensFullFuture;
-				semanticTokensFullFuture.get() // background thread with cancellation support, no timeout needed
-						.ifPresent(versionedSemanticTokens ->
-								versionedSemanticTokens.apply(this::saveStyle, this::invalidateTextPresentation));
-			} catch (InterruptedException e) {
-				LanguageServerPlugin.logError(e);
-				Thread.currentThread().interrupt();
-			} catch (Exception e) {
-				if (!CancellationUtil.isRequestCancelledException(e)) { // do not report error if the server has cancelled the request
+		final var semanticTokensFullFuture = requestSemanticTokensFull();
+		if (semanticTokensFullFuture != null) {
+			semanticTokensFullFuture.thenAccept(this::applySemanticTokens).exceptionally(e -> {
+				if (!CancellationUtil.isRequestCancelledException(e)) {
 					LanguageServerPlugin.logError(e);
 				}
-			}
+				return null;
+			});
 		}
 	}
 
@@ -274,8 +327,8 @@ public class SemanticHighlightReconcilerStrategy
 	 */
 	private void fullReconcileOnce() {
 		var ts = DocumentUtil.getDocumentModificationStamp(document);
-		if (ts != timestamp) {
-			fullReconcile();
+		// a cancelled reconcile is not remembered as done, or the next one for the same content is left out
+		if (ts != timestamp && fullReconcile()) {
 			timestamp = ts;
 		}
 	}
